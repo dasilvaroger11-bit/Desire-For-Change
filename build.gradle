@@ -1,0 +1,178 @@
+plugins {
+	id 'fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+repositories {
+	// Add repositories to retrieve artifacts from in here.
+	// You should only use this when depending on other mods because
+	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
+	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
+	// for more information about repositories.
+}
+
+loom {
+	splitEnvironmentSourceSets()
+
+	mods {
+		"the-power-limit" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+}
+
+
+dependencies {
+	// To change the versions see the gradle.properties file
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+	// Fabric API. This is technically optional, but you probably want it anyway.
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 17
+}
+
+java {
+	// Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+	// if it is present.
+	// If you remove this line, sources will not be generated.
+	withSourcesJar()
+
+	sourceCompatibility = JavaVersion.VERSION_17
+	targetCompatibility = JavaVersion.VERSION_17
+}
+
+jar {
+	def projectName = project.name
+	inputs.property "projectName", projectName
+
+	from("LICENSE") {
+		rename { "${it}_$projectName"}
+	}
+}
+
+// configure the maven publication
+publishing {
+	publications {
+		create("mavenJava", MavenPublication) {
+			from components.java
+		}
+	}
+
+	// See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+	repositories {
+		// Add repositories to publish to here.
+		// Notice: This block does NOT have the same function as the block in the top level.
+		// The repositories here will be used for publishing your artifact, not for
+		// retrieving dependencies.
+	}
+}
+
+// Use the actual vanilla 1.20.1 diamond sprites, preserving their exact silhouettes,
+// alpha and wooden handles. Loom supplies the original client jar before resources run.
+def emeraldAssets = layout.buildDirectory.dir('generated/emeraldAssets')
+def emeraldClientJar = project.hasProperty('vanillaClientJar') ? file(project.property('vanillaClientJar')) : new File(gradle.gradleUserHomeDir, "caches/fabric-loom/${project.minecraft_version}/minecraft-client.jar")
+sourceSets.main.resources.srcDir(emeraldAssets)
+tasks.register('generateEmeraldAssets') {
+    notCompatibleWithConfigurationCache('Reads Loom client jar and project path at execution')
+    outputs.dir(emeraldAssets)
+    inputs.property('minecraftVersion', project.minecraft_version)
+    inputs.property('paletteVersion', 3)
+    inputs.file(emeraldClientJar).optional()
+    doLast {
+        def clientJar = emeraldClientJar
+        if (!clientJar.isFile()) throw new GradleException('Vanilla client jar not found. Supply -PvanillaClientJar=<path to Minecraft 1.20.1.jar>.')
+        def root = emeraldAssets.get().asFile
+        def jobs = [:]
+        ['helmet','chestplate','leggings','boots','sword','pickaxe','axe','shovel','hoe'].each { part ->
+            jobs["item/diamond_${part}.png"] = "item/emerald_${part}.png"
+        }
+        [1,2].each { layer -> jobs["models/armor/diamond_layer_${layer}.png"] = "models/armor/emerald_layer_${layer}.png" }
+        // A source can produce several palettes: key entries by source + destination.
+        def paletteJobs = jobs.collect { source,target -> [source,target] }
+        ['helmet','chestplate','leggings','boots'].each { part -> paletteJobs.add(["item/diamond_${part}.png","item/rubi_${part}.png"]) }
+        [1,2].each { layer -> paletteJobs.add(["models/armor/diamond_layer_${layer}.png","models/armor/rubi_layer_${layer}.png"]) }
+        ['sword','pickaxe','axe','shovel','hoe'].each { part -> paletteJobs.add(["item/diamond_${part}.png","item/safira_${part}.png"]) }
+        new java.util.zip.ZipFile(clientJar).withCloseable { zip ->
+            paletteJobs.each { job ->
+                def source=job[0], target=job[1]
+                def entry = zip.getEntry("assets/minecraft/textures/${source}")
+                if (entry == null) throw new GradleException("Missing vanilla texture ${source}")
+                def image = zip.getInputStream(entry).withCloseable { javax.imageio.ImageIO.read(it) }
+                def out = new java.awt.image.BufferedImage(image.width, image.height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                for (int y=0;y<image.height;y++) for (int x=0;x<image.width;x++) {
+                    int argb = image.getRGB(x,y)
+                    int alpha = (argb >>> 24) & 255, red = (argb >>> 16) & 255, green = (argb >>> 8) & 255, blue = argb & 255
+                    float[] hsv = java.awt.Color.RGBtoHSB(red,green,blue,null)
+                    // Only blue/cyan diamond material; wood and dark neutral outlines are untouched.
+                    if (alpha > 0 && hsv[0] >= 0.40f && hsv[0] <= 0.72f && hsv[1] > 0.12f) {
+                        // Groovy can promote arithmetic to Double; AWT requires three primitive floats.
+                        double baseHue = target.contains('/rubi_') ? 0.985d : target.contains('/safira_') ? 0.61d : 0.405d
+                        float hue = (float) ((baseHue + (hsv[0] - 0.5d) * 0.20d + 1.0d) % 1.0d)
+                        float saturation = (float) Math.min(1.0d, hsv[1] * 1.10d)
+                        float brightness = (float) (target.contains('/rubi_') ? hsv[2]*0.90d : target.contains('/safira_') ? hsv[2]*0.93d : hsv[2])
+                        int rgb = java.awt.Color.HSBtoRGB((float) hue, (float) saturation, brightness)
+                        argb = (alpha << 24) | (rgb & 0xffffff)
+                    }
+                    out.setRGB(x,y,argb)
+                }
+                def output = new File(root, "assets/the-power-limit/textures/${target}")
+                output.parentFile.mkdirs()
+                javax.imageio.ImageIO.write(out, 'PNG', output)
+            }
+        }
+    }
+}
+tasks.named('processResources') { dependsOn tasks.named('generateEmeraldAssets') }
+
+// sourcesJar also packages main resources, including the generated emerald textures.
+tasks.named('sourcesJar') { dependsOn tasks.named('generateEmeraldAssets') }
+
+// Compose the authored crystal overlays over the original 1.20.1 rock faces.
+// Separate task/output avoids conflicting with the emerald generator or source assets.
+def gemOreAssets = layout.buildDirectory.dir('generated/gemOreAssets')
+sourceSets.main.resources.srcDir(gemOreAssets)
+tasks.register('generateGemOreAssets') {
+    notCompatibleWithConfigurationCache('Reads Loom client jar at execution')
+    inputs.files(file('artwork/gems/rubi_ore_overlay.png'), file('artwork/gems/safira_ore_overlay.png'))
+    inputs.file(emeraldClientJar).optional()
+    outputs.dir(gemOreAssets)
+    doLast {
+        new java.util.zip.ZipFile(emeraldClientJar).withCloseable { zip ->
+            ['rubi','safira'].each { gem ->
+                ['stone','deepslate','deepslate_top'].each { rock ->
+                    def entry = zip.getEntry("assets/minecraft/textures/block/${rock}.png")
+                    if (entry == null) throw new GradleException("Missing vanilla rock ${rock}")
+                    def base = zip.getInputStream(entry).withCloseable { javax.imageio.ImageIO.read(it) }
+                    def overlay = javax.imageio.ImageIO.read(file("artwork/gems/${gem}_ore_overlay.png"))
+                    def out = new java.awt.image.BufferedImage(base.width,base.height,java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                    def g = out.createGraphics()
+                    try { g.drawImage(base,0,0,null); g.drawImage(overlay,0,0,base.width,base.height,null) } finally { g.dispose() }
+                    def name = rock == 'stone' ? "${gem}_ore" : "deepslate_${gem}_ore" + (rock == 'deepslate_top' ? '_top' : '')
+                    def target = new File(gemOreAssets.get().asFile,"assets/the-power-limit/textures/block/${name}.png")
+                    target.parentFile.mkdirs()
+                    javax.imageio.ImageIO.write(out,'PNG',target)
+                }
+            }
+        }
+    }
+}
+tasks.named('processResources') { dependsOn tasks.named('generateGemOreAssets') }
+tasks.named('sourcesJar') { dependsOn tasks.named('generateGemOreAssets') }
+
+// Exact installable artifact name, keeping the mod identifier unchanged.
+tasks.named("remapJar") { archiveFileName.set("Desire-For-Change 1.4.1.jar") }
